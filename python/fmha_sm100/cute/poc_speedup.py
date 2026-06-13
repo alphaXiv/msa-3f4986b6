@@ -28,7 +28,12 @@ import torch
 import torch.nn.functional as F
 
 import test_sparse_atten as T
-from interface import sparse_atten_func
+from interface import sparse_atten_func, sparse_atten_nvfp4_kv_func
+
+# Transformer Engine's quantize module imports flash_attn_3 unconditionally;
+# install the same stub the test module uses before importing quantize.
+T._install_flash_attn3_stub_for_te_import()
+from quantize import quantize_bf16_to_nvfp4_128x4  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[3]          # repo root
 ART = ROOT / ".openresearch" / "artifacts"
@@ -67,6 +72,29 @@ def make_sparse_call(inp):
             blk_kv=BLK, causal=True, softmax_scale=inp["softmax_scale"],
             cu_seqlens_q=inp["cu_seqlens_q"], cu_seqlens_k=inp["cu_seqlens_k"],
             max_seqlen_q=inp["max_seqlen_q"], max_seqlen_k=inp["max_seqlen_k"],
+            schedule=inp["schedule"], return_softmax_lse=True,
+        )
+    return call
+
+
+def make_nvfp4_sparse_call(inp):
+    """Same sparse kernel as `make_sparse_call`, but with K/V swapped for an
+    NVFP4-packed KV cache (the paper's actual production config).  K/V are
+    quantized once up front so the per-iter timing only covers the kernel."""
+    q = inp["q"]
+    k_q = quantize_bf16_to_nvfp4_128x4(inp["k"])
+    v_q = quantize_bf16_to_nvfp4_128x4(inp["v"])
+
+    def call():
+        return sparse_atten_nvfp4_kv_func(
+            q, k_q.data, v_q.data,
+            k_q.scale_128x4, v_q.scale_128x4,
+            k_q.global_scale, v_q.global_scale,
+            inp["k2q_row_ptr"], inp["k2q_q_indices"], TOPK,
+            blk_kv=BLK, causal=True, softmax_scale=inp["softmax_scale"],
+            cu_seqlens_q=inp["cu_seqlens_q"], cu_seqlens_k=inp["cu_seqlens_k"],
+            max_seqlen_q=inp["max_seqlen_q"], max_seqlen_k=inp["max_seqlen_k"],
+            partial_dtype=torch.bfloat16,
             schedule=inp["schedule"], return_softmax_lse=True,
         )
     return call
@@ -128,10 +156,14 @@ def main():
             dim=DIM, topk=TOPK, blk_kv=BLK, causal=True, dtype=DTYPE,
         )
         sp = bench_ms(make_sparse_call(inp))
+        nv = bench_ms(make_nvfp4_sparse_call(inp))
         dn = bench_ms(make_dense_call(inp, S))
         spd = dn / sp
-        rows.append((S, dn, sp, spd))
-        print(f"  S={S:>7}  dense={dn:8.3f}ms  sparse={sp:8.3f}ms  speedup={spd:5.2f}x")
+        spd_nv = dn / nv
+        rows.append((S, dn, sp, nv, spd, spd_nv))
+        print(f"  S={S:>7}  dense={dn:8.3f}ms  sparse_bf16={sp:8.3f}ms  "
+              f"sparse_nvfp4_kv={nv:8.3f}ms  speedup(bf16)={spd:5.2f}x  "
+              f"speedup(nvfp4_kv)={spd_nv:5.2f}x")
 
     # ---- write EVAL.md ----
     lines = ["# MSA PoC results\n"]
@@ -145,26 +177,38 @@ def main():
         lines.append(f"| {S} | {c:.6f} | {md:.4f} |")
     lines.append("")
     lines.append("## 2. Speedup: sparse prefill vs dense full attention "
-                 "(bf16, h_q=64/h_kv=4, topk=16, page=128)\n")
-    lines.append("| ctx (q=kv) | dense ms | sparse ms | speedup |")
-    lines.append("|---:|---:|---:|---:|")
+                 "(h_q=64/h_kv=4, topk=16, page=128)\n")
+    lines.append("Two MSA sparse variants are timed against the same dense SDPA "
+                 "baseline: `bf16` keeps the bf16 KV cache, and `nvfp4_kv` swaps "
+                 "K/V for an NVFP4-packed cache (paper's production config, "
+                 "~4x smaller KV memory at long context).\n")
+    lines.append("| ctx (q=kv) | dense ms | sparse bf16 ms | sparse nvfp4_kv ms | "
+                 "speedup (bf16) | speedup (nvfp4_kv) |")
+    lines.append("|---:|---:|---:|---:|---:|---:|")
     best = rows[-1]
-    for S, dn, sp, spd in rows:
-        lines.append(f"| {S} | {dn:.3f} | {sp:.3f} | {spd:.2f}x |")
+    for S, dn, sp, nv, spd, spd_nv in rows:
+        lines.append(
+            f"| {S} | {dn:.3f} | {sp:.3f} | {nv:.3f} | {spd:.2f}x | {spd_nv:.2f}x |"
+        )
     lines.append("")
     lines.append(f"Speedup grows with context: at ctx={best[0]} MSA sparse prefill "
-                 f"is **{best[3]:.2f}x** faster than dense full attention. Sparse "
-                 f"keeps a fixed {TOPK*BLK}-token KV budget per query while dense "
-                 f"cost grows with sequence length (paper Fig 4 mechanism).\n")
+                 f"is **{best[4]:.2f}x** (bf16 KV) / **{best[5]:.2f}x** "
+                 f"(NVFP4 KV) faster than dense full attention. Sparse keeps a "
+                 f"fixed {TOPK*BLK}-token KV budget per query while dense cost "
+                 f"grows with sequence length (paper Fig 4 mechanism); the "
+                 f"NVFP4-KV bar additionally demonstrates the ~4x KV-memory "
+                 f"shrink that ships in production.\n")
     eval_md = "\n".join(lines)
     (ART / "EVAL.md").write_text(eval_md)
     (ROOT / "EVAL.md").write_text(eval_md)
 
     # ---- machine-readable companion ----
     with open(ART / "speedup.tsv", "w") as f:
-        f.write("ctx\tdense_ms\tsparse_ms\tspeedup\n")
-        for S, dn, sp, spd in rows:
-            f.write(f"{S}\t{dn:.4f}\t{sp:.4f}\t{spd:.4f}\n")
+        f.write("ctx\tdense_ms\tsparse_bf16_ms\tsparse_nvfp4_kv_ms\t"
+                "speedup_bf16\tspeedup_nvfp4_kv\n")
+        for S, dn, sp, nv, spd, spd_nv in rows:
+            f.write(f"{S}\t{dn:.4f}\t{sp:.4f}\t{nv:.4f}\t"
+                    f"{spd:.4f}\t{spd_nv:.4f}\n")
 
     print("\n===== EVAL.md =====")
     print(eval_md)
