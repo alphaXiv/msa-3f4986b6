@@ -23,9 +23,12 @@ echo "=========================================================="
 nvidia-smi --query-gpu=name,compute_cap,memory.total,driver_version --format=csv || true
 
 echo "--- installing cu128 torch (Blackwell sm_100) ---"
-pip install -q --index-url https://download.pytorch.org/whl/cu128 torch 2>&1 | tail -2
+# Version floor + --upgrade is load-bearing: the stock image ships
+# torch 2.4.1+cu124 (no sm_100), and a bare "pip install torch" treats that as
+# already satisfying the requirement and never fetches the cu128 build.
+pip install -q --upgrade --index-url https://download.pytorch.org/whl/cu128 "torch>=2.7" 2>&1 | tail -2
 echo "--- installing CuTe-DSL sparse-attention deps (NVRTC, no nvcc) ---"
-pip install -q "nvidia-cutlass-dsl>=4.4.1" "quack-kernels>=0.2.10" 2>&1 | tail -3
+pip install -q "nvidia-cutlass-dsl>=4.4.1" "quack-kernels>=0.2.10" "pytest" 2>&1 | tail -3
 
 export PYTHONUNBUFFERED=1
 python -c "import torch; p=torch.cuda.get_device_properties(0); print('torch', torch.__version__, 'cuda', torch.version.cuda, '|', torch.cuda.get_device_name(0), 'sm', p.major, p.minor)"
