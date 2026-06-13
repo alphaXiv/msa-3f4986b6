@@ -133,6 +133,11 @@ def main():
 
     print("\n=== 2. Speedup: MSA sparse prefill vs dense full attention ===")
     rows = []
+    # Per-S optional FP8-KV-cache timing (BF16 Q + FP8 K/V via the
+    # mixed-dtype path in _resolve_forward_mma_dtypes).  Currently only
+    # populated at S=65536 to isolate the compounding gain from KV-cache
+    # quantization on top of block sparsity.
+    fp8_kv_ms_by_S: dict[int, float] = {}
     for S in SPEEDUP_SEQS:
         inp = T._build_sparse_inputs(
             q_lens=(S,), k_lens=(S,), head_kv=HEAD_KV, qhead_per_kv=QHEAD_PER_KV,
@@ -142,11 +147,32 @@ def main():
         sp = bench_ms(sparse_call)
         del sparse_call
         free()
+        if S == 65536:
+            # Cast the KV cache to FP8 E4M3 in place and re-time the sparse
+            # kernel.  sparse_atten_func / _resolve_forward_mma_dtypes accept
+            # BF16 Q + FP8 K/V and stage K/V back to BF16 for MMA, so this
+            # measures KV-cache quantization alone (no Q-side change).
+            inp["k"] = inp["k"].to(torch.float8_e4m3fn)
+            inp["v"] = inp["v"].to(torch.float8_e4m3fn)
+            fp8_sparse_call = make_sparse_call(inp)
+            fp8_sp = bench_ms(fp8_sparse_call)
+            fp8_kv_ms_by_S[S] = fp8_sp
+            del fp8_sparse_call
+            free()
         dense_call = make_dense_call(inp, S)
         dn = bench_ms(dense_call)
         spd = dn / sp
         rows.append((S, dn, sp, spd))
-        print(f"  S={S:>7}  dense={dn:8.3f}ms  sparse={sp:8.3f}ms  speedup={spd:5.2f}x")
+        extra = ""
+        if S in fp8_kv_ms_by_S:
+            extra = (
+                f"  fp8_kv_sparse={fp8_kv_ms_by_S[S]:8.3f}ms"
+                f"  fp8_kv/bf16_sparse={sp / fp8_kv_ms_by_S[S]:5.2f}x"
+            )
+        print(
+            f"  S={S:>7}  dense={dn:8.3f}ms  sparse={sp:8.3f}ms  "
+            f"speedup={spd:5.2f}x{extra}"
+        )
         del inp, dense_call
         free()
 
@@ -163,25 +189,64 @@ def main():
     lines.append("")
     lines.append("## 2. Speedup: sparse prefill vs dense full attention "
                  "(bf16, h_q=64/h_kv=4, topk=16, page=128)\n")
-    lines.append("| ctx (q=kv) | dense ms | sparse ms | speedup |")
-    lines.append("|---:|---:|---:|---:|")
+    lines.append(
+        "The `fp8_kv ms` column is BF16 Q with the K/V cache cast to "
+        "FP8 E4M3 (staged back to BF16 for MMA via the mixed-dtype path) "
+        "and isolates the compounding gain from KV-cache quantization on "
+        "top of block sparsity. It is reported only at the longest context "
+        "where the KV-cache DRAM cost dominates.\n"
+    )
+    lines.append(
+        "| ctx (q=kv) | dense ms | sparse ms | speedup | fp8_kv ms | "
+        "speedup over bf16 sparse |"
+    )
+    lines.append("|---:|---:|---:|---:|---:|---:|")
     best = rows[-1]
     for S, dn, sp, spd in rows:
-        lines.append(f"| {S} | {dn:.3f} | {sp:.3f} | {spd:.2f}x |")
+        if S in fp8_kv_ms_by_S:
+            fp8_sp = fp8_kv_ms_by_S[S]
+            fp8_ratio = sp / fp8_sp
+            lines.append(
+                f"| {S} | {dn:.3f} | {sp:.3f} | {spd:.2f}x | "
+                f"{fp8_sp:.3f} | {fp8_ratio:.2f}x |"
+            )
+        else:
+            lines.append(
+                f"| {S} | {dn:.3f} | {sp:.3f} | {spd:.2f}x | - | - |"
+            )
     lines.append("")
     lines.append(f"Speedup grows with context: at ctx={best[0]} MSA sparse prefill "
                  f"is **{best[3]:.2f}x** faster than dense full attention. Sparse "
                  f"keeps a fixed {TOPK*BLK}-token KV budget per query while dense "
                  f"cost grows with sequence length (paper Fig 4 mechanism).\n")
+    if 65536 in fp8_kv_ms_by_S:
+        fp8_sp = fp8_kv_ms_by_S[65536]
+        # find bf16 sparse ms at S=65536
+        bf16_sp_65k = next(sp for S, _, sp, _ in rows if S == 65536)
+        lines.append(
+            f"At ctx=65536, casting only the KV cache to FP8 E4M3 (BF16 Q "
+            f"unchanged) gives an additional **{bf16_sp_65k / fp8_sp:.2f}x** "
+            f"speedup over the BF16 sparse kernel ({bf16_sp_65k:.3f}ms -> "
+            f"{fp8_sp:.3f}ms). This is a separate paper claim from the "
+            f"topk-budget mechanism — KV-cache quantization compounds with "
+            f"block sparsity.\n"
+        )
     eval_md = "\n".join(lines)
     (ART / "EVAL.md").write_text(eval_md)
     (ROOT / "EVAL.md").write_text(eval_md)
 
     # ---- machine-readable companion ----
     with open(ART / "speedup.tsv", "w") as f:
-        f.write("ctx\tdense_ms\tsparse_ms\tspeedup\n")
+        f.write("ctx\tdense_ms\tsparse_ms\tspeedup\tfp8_kv_ms\tspeedup_over_bf16_sparse\n")
         for S, dn, sp, spd in rows:
-            f.write(f"{S}\t{dn:.4f}\t{sp:.4f}\t{spd:.4f}\n")
+            if S in fp8_kv_ms_by_S:
+                fp8_sp = fp8_kv_ms_by_S[S]
+                f.write(
+                    f"{S}\t{dn:.4f}\t{sp:.4f}\t{spd:.4f}\t"
+                    f"{fp8_sp:.4f}\t{sp / fp8_sp:.4f}\n"
+                )
+            else:
+                f.write(f"{S}\t{dn:.4f}\t{sp:.4f}\t{spd:.4f}\t\t\n")
 
     print("\n===== EVAL.md =====")
     print(eval_md)
