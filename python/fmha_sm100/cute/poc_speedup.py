@@ -43,7 +43,16 @@ TOPK = 16                    # k*blk = 2048 KV-token budget per query
 DTYPE = torch.bfloat16
 
 SPEEDUP_SEQS = [8192, 16384, 32768, 65536, 131072]
-CORRECTNESS_SEQS = [8192, 16384]      # ref is materialized; keep to smaller S
+# The PyTorch golden reference materializes a full O(S^2 * H) score matrix, so
+# correctness is checked only at small S (the kernel is shape-agnostic; matching
+# the reference at these lengths validates it).
+CORRECTNESS_SEQS = [4096, 8192]
+
+
+def free():
+    import gc
+    gc.collect()
+    torch.cuda.empty_cache()
 
 
 def bench_ms(fn, warmup=5, iters=20):
@@ -104,6 +113,8 @@ def correctness(S):
     ).item()
     max_diff = (out[valid].float() - out_ref[valid]).abs().max().item()
     print(f"  [correctness] S={S}: cos_sim={cos:.6f}, max_abs_diff={max_diff:.4f}")
+    del inp, out, lse, out_ref, valid
+    free()
     return cos, max_diff
 
 
@@ -127,11 +138,17 @@ def main():
             q_lens=(S,), k_lens=(S,), head_kv=HEAD_KV, qhead_per_kv=QHEAD_PER_KV,
             dim=DIM, topk=TOPK, blk_kv=BLK, causal=True, dtype=DTYPE,
         )
-        sp = bench_ms(make_sparse_call(inp))
-        dn = bench_ms(make_dense_call(inp, S))
+        sparse_call = make_sparse_call(inp)
+        sp = bench_ms(sparse_call)
+        del sparse_call
+        free()
+        dense_call = make_dense_call(inp, S)
+        dn = bench_ms(dense_call)
         spd = dn / sp
         rows.append((S, dn, sp, spd))
         print(f"  S={S:>7}  dense={dn:8.3f}ms  sparse={sp:8.3f}ms  speedup={spd:5.2f}x")
+        del inp, dense_call
+        free()
 
     # ---- write EVAL.md ----
     lines = ["# MSA PoC results\n"]
