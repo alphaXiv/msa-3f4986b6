@@ -204,7 +204,7 @@ def bench_dense(b, h_q, h_k, q_len, k_len, d, output_mode, causal, dtype_str,
 
 
 def bench_paged(b, h_q, h_k, q_len, k_len, d, output_mode, causal, dtype_str,
-                page_size=128, use_mbu=False):
+                page_size=128, num_kv_splits=-1, use_mbu=False):
     """Paged dense path (page-table indirection via shuffled kv_indices).
 
     Port of reference bench_flashinfer_paged: HND-like K/V cache layout
@@ -237,6 +237,7 @@ def bench_paged(b, h_q, h_k, q_len, k_len, d, output_mode, causal, dtype_str,
     plan_info = fmha_sm100_plan(qo_lens, kv_lens, h_q,
         qo_offset=qo_offset_tensor,
         page_size=page_size,
+        num_kv_splits=num_kv_splits,
         output_maxscore=True,
         num_kv_heads=h_k,
     )
@@ -476,36 +477,47 @@ def run_sparse_prefill(args):
 
 
 def run_decode(args):
-    """Ragged dense batch decode, MBU metric, h_q=64/h_k=4. q_len=4 matches reference."""
+    """Ragged dense batch decode, MBU metric, h_q=64/h_k=4. q_len=4 matches reference.
+
+    Emits one row per ``--num-kv-splits`` value so the split-KV cost heuristic
+    in ``_fmha_sm100_plan`` (auto choice at ``num_kv_splits=-1``) can be
+    compared head-to-head against explicit split counts.
+    """
     emit_section(f"Decode (ragged dense, MBU, h={DECODE_H_Q}/{DECODE_H_K}, {DTYPE})")
     decode_q = 4
     for b in args.decode_b:
         for k in args.decode_k:
-            progress(f"Decode q={decode_q} k={k} b={b}")
-            try:
-                with _suppress_stdout():
-                    r = bench_dense(b, DECODE_H_Q, DECODE_H_K, decode_q, k, args.head_dim,
-                                    args.output_mode, causal=True, dtype_str=DTYPE, use_mbu=True)
-                print_row(decode_q, k, DTYPE, b, DECODE_H_Q, DECODE_H_K, args.head_dim, *r)
-            except Exception as e:
-                progress(f"ERROR: {e}")
+            for nks in args.num_kv_splits:
+                progress(f"Decode q={decode_q} k={k} b={b} num_kv_splits={nks}")
+                try:
+                    with _suppress_stdout():
+                        r = bench_dense(b, DECODE_H_Q, DECODE_H_K, decode_q, k, args.head_dim,
+                                        args.output_mode, causal=True, dtype_str=DTYPE,
+                                        num_kv_splits=nks, use_mbu=True)
+                    print_row(decode_q, k, DTYPE, b, DECODE_H_Q, DECODE_H_K, args.head_dim, *r)
+                except Exception as e:
+                    progress(f"ERROR: {e}")
 
 
 def run_paged_decode(args):
-    """Paged dense batch decode, MBU metric, h_q=64/h_k=4. q_len=4 matches reference."""
+    """Paged dense batch decode, MBU metric, h_q=64/h_k=4. q_len=4 matches reference.
+
+    Emits one row per ``--num-kv-splits`` value (see :func:`run_decode`).
+    """
     emit_section(f"Paged Decode (paged dense, MBU, page=128, h={DECODE_H_Q}/{DECODE_H_K}, {DTYPE})")
     decode_q = 4
     for b in args.decode_b:
         for k in args.decode_k:
-            progress(f"Paged Decode q={decode_q} k={k} b={b}")
-            try:
-                with _suppress_stdout():
-                    r = bench_paged(b, DECODE_H_Q, DECODE_H_K, decode_q, k, args.head_dim,
-                                    args.output_mode, causal=True, dtype_str=DTYPE,
-                                    page_size=args.blk_kv, use_mbu=True)
-                print_row(decode_q, k, DTYPE, b, DECODE_H_Q, DECODE_H_K, args.head_dim, *r)
-            except Exception as e:
-                progress(f"ERROR: {e}")
+            for nks in args.num_kv_splits:
+                progress(f"Paged Decode q={decode_q} k={k} b={b} num_kv_splits={nks}")
+                try:
+                    with _suppress_stdout():
+                        r = bench_paged(b, DECODE_H_Q, DECODE_H_K, decode_q, k, args.head_dim,
+                                        args.output_mode, causal=True, dtype_str=DTYPE,
+                                        page_size=args.blk_kv, num_kv_splits=nks, use_mbu=True)
+                    print_row(decode_q, k, DTYPE, b, DECODE_H_Q, DECODE_H_K, args.head_dim, *r)
+                except Exception as e:
+                    progress(f"ERROR: {e}")
 
 
 def run_sparse_decode(args):
@@ -552,6 +564,9 @@ def main():
         help="Comma-separated KV lengths for decode sections")
     parser.add_argument("--decode-b", type=str, default=None,
         help="Comma-separated batch sizes for decode sections")
+    parser.add_argument("--num-kv-splits", type=str, default="-1",
+        help="Comma-separated num_kv_splits values for dense/paged decode rows "
+             "(e.g. '-1,1,4,8,16'); -1 selects the auto split-KV heuristic")
     parser.add_argument("--topk", type=int, default=16, choices=[4, 8, 16, 32],
         help="Sparse top-K pages per token")
     parser.add_argument("--head-dim", type=int, default=128)
@@ -584,6 +599,7 @@ def main():
             raise ValueError(f"unknown TP config {tp}, valid: {sorted(TP_CONFIGS)}")
     args.decode_k = parse_int_list(args.decode_k) if args.decode_k else [8192, 16384, 32768, 65536]
     args.decode_b = parse_int_list(args.decode_b) if args.decode_b else [32, 64, 128]
+    args.num_kv_splits = parse_int_list(args.num_kv_splits) if args.num_kv_splits else [-1]
 
     selected_sections = {item.strip().lower() for item in args.sections.split(",") if item.strip()}
     unknown = selected_sections - set(SECTIONS) - {"all"}
