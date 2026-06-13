@@ -55,12 +55,9 @@ if [ "$have_nvcc" -eq 0 ]; then
   # `nvidia` is a PEP-420 namespace package, so nvidia.__file__ is None; use
   # __path__ to find the wheels' install dir, with a find() fallback.
   NVD=$(python -c "import nvidia; print(nvidia.__path__[0])")
-  echo "nvidia wheels dir: $NVD"; ls "$NVD" 2>/dev/null | tr '\n' ' '; echo
-  if [ ! -x "$NVD/cuda_nvcc/bin/nvcc" ]; then
-    found=$(find / -name nvcc -path '*cuda_nvcc*' 2>/dev/null | head -1)
-    [ -n "$found" ] && NVD=$(dirname "$(dirname "$(dirname "$found")")")
-  fi
-  echo "nvcc wheel binary: $NVD/cuda_nvcc/bin/nvcc"
+  echo "nvidia wheels dir: $NVD"
+  echo "cuda_nvcc/bin:"; ls "$NVD/cuda_nvcc/bin" 2>/dev/null | tr '\n' ' '; echo
+  [ -x "$NVD/cuda_nvcc/bin/nvcc" ] || { echo "nvcc wheel missing at $NVD/cuda_nvcc/bin/nvcc"; exit 1; }
   export CUDA_HOME=/opt/cudahome
   rm -rf "$CUDA_HOME"; mkdir -p "$CUDA_HOME/bin" "$CUDA_HOME/include" "$CUDA_HOME/lib64"
   cp -asn "$NVD/cuda_nvcc/bin/." "$CUDA_HOME/bin/" 2>/dev/null || true
