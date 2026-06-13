@@ -184,7 +184,10 @@ def _get_nvcc_flags(cache_dir, fmha=True):
         "-O3", "-std=c++20",
         "--expt-relaxed-constexpr", "--expt-extended-lambda",
         "-gencode=arch=compute_100a,code=sm_100a",
-        "-gencode=arch=compute_103a,code=sm_103a",
+        # sm_103a (Blackwell Ultra) needs CUDA >= 12.9; only emit it when asked,
+        # so a CUDA 12.8 toolkit can build the sm_100a kernels for a B200.
+        *(["-gencode=arch=compute_103a,code=sm_103a"]
+          if os.environ.get("FMHA_ENABLE_SM103") is not None else []),
         "-static-global-template-stub=false",
         "-DFLASHINFER_ENABLE_BF16",
         "-DFLASHINFER_ENABLE_FP8_E4M3",
