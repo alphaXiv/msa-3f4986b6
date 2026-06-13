@@ -2,40 +2,88 @@
 # Minimal proof-of-concept for MiniMax Sparse Attention (MSA) on 1x B200 (SM100).
 #
 # Demonstrates the paper's core efficiency claim at the smallest config that
-# still illustrates it, using the CuTe-DSL kernel path. That path JIT-compiles
-# via NVRTC bundled inside the nvidia-cutlass-dsl pip package, so it needs NO
-# system CUDA toolkit (nvcc) and NO CUTLASS C++ submodule. The only host
-# requirement is a Blackwell-capable PyTorch (the stock image ships cu124, which
-# has no sm_100 support), so we install cu128 torch first.
+# still illustrates it, using the CuTe-DSL kernel path.
 #
-# poc_speedup.py then:
-#   (1) checks MSA's block-sparse kernel output against the repo's PyTorch golden
-#       sparse reference (kernel correctness == quality claim at kernel level);
-#   (2) times sparse_atten_func vs torch SDPA full attention across context
-#       lengths, showing the speedup grows with length (paper Fig 4 mechanism).
+# Toolchain notes (the stock RunPod image ships torch 2.4.1+cu124 and no usable
+# CUDA toolkit; both are inadequate for Blackwell):
+#   - cu128 PyTorch: the stock cu124 build has no sm_100 support.
+#   - nvcc 12.8: the MSA q2k->k2q CSR builder (build_k2q_csr.cu) is a torch CUDA
+#     cpp_extension compiled at import with -arch=sm_100, so it needs ninja and
+#     an nvcc >= 12.8. We provision nvcc from pip wheels (deterministic; the
+#     distro apt CUDA repo proved unreliable here) merged into a CUDA_HOME.
+#   - nvidia-cutlass-dsl: the attention kernel itself is NVRTC-compiled by this
+#     package (no nvcc needed for it).
+#
+# poc_speedup.py then (1) checks MSA's block-sparse kernel output against the
+# repo's PyTorch golden sparse reference, and (2) times sparse_atten_func vs
+# torch SDPA full attention across context lengths (paper Fig 4 mechanism).
 set -euo pipefail
 cd "$(dirname "$0")"
 ROOT="$(pwd)"
 
 echo "=========================================================="
-echo " MSA PoC (CuTe-DSL / NVRTC)  |  $(date -u)"
+echo " MSA PoC (CuTe-DSL)  |  $(date -u)"
 echo "=========================================================="
 nvidia-smi --query-gpu=name,compute_cap,memory.total,driver_version --format=csv || true
+echo "os: $(. /etc/os-release 2>/dev/null && echo "$PRETTY_NAME")"
 
-echo "--- installing cu128 torch (Blackwell sm_100) ---"
-# Version floor + --upgrade is load-bearing: the stock image ships
-# torch 2.4.1+cu124 (no sm_100), and a bare "pip install torch" treats that as
-# already satisfying the requirement and never fetches the cu128 build.
+# ---------------------------------------------------------------------------
+# 1. cu128 torch (Blackwell sm_100).  Version floor + --upgrade is load-bearing:
+#    a bare "pip install torch" treats the stock cu124 build as satisfying the
+#    requirement and never fetches cu128.
+# ---------------------------------------------------------------------------
+echo "--- installing cu128 torch ---"
 pip install -q --upgrade --index-url https://download.pytorch.org/whl/cu128 "torch>=2.7" 2>&1 | tail -2
-echo "--- installing CuTe-DSL sparse-attention deps (NVRTC, no nvcc) ---"
-pip install -q "nvidia-cutlass-dsl>=4.4.1" "quack-kernels>=0.2.10" "pytest" 2>&1 | tail -3
+echo "--- installing CuTe-DSL deps + build tools ---"
+pip install -q "nvidia-cutlass-dsl>=4.4.1" "quack-kernels>=0.2.10" "ninja" "pytest" 2>&1 | tail -3
+
+# ---------------------------------------------------------------------------
+# 2. nvcc 12.8 for the CSR cpp_extension (-arch=sm_100), provisioned from pip
+#    wheels and merged into a single CUDA_HOME tree (symlinks).
+# ---------------------------------------------------------------------------
+have_nvcc=0
+if command -v nvcc >/dev/null 2>&1; then
+  v=$(nvcc --version | grep -oE 'release [0-9]+\.[0-9]+' | grep -oE '[0-9]+\.[0-9]+')
+  if [ "${v%.*}" -gt 12 ] || { [ "${v%.*}" -eq 12 ] && [ "${v#*.}" -ge 8 ]; }; then
+    have_nvcc=1; export CUDA_HOME="$(dirname "$(dirname "$(command -v nvcc)")")"
+  fi
+fi
+if [ "$have_nvcc" -eq 0 ]; then
+  echo "--- provisioning nvcc 12.8 from pip wheels ---"
+  pip install -q "nvidia-cuda-nvcc-cu12~=12.8.0" "nvidia-cuda-runtime-cu12~=12.8.0" \
+      "nvidia-cuda-cccl-cu12~=12.8.0" "nvidia-cuda-nvrtc-cu12~=12.8.0"
+  NVD=$(python -c "import nvidia, os; print(os.path.dirname(nvidia.__file__))")
+  export CUDA_HOME=/opt/cudahome
+  mkdir -p "$CUDA_HOME/bin" "$CUDA_HOME/include" "$CUDA_HOME/lib64"
+  cp -asn "$NVD/cuda_nvcc/bin/." "$CUDA_HOME/bin/" 2>/dev/null || true
+  ln -sfn "$NVD/cuda_nvcc/nvvm" "$CUDA_HOME/nvvm"
+  for p in cuda_nvcc cuda_runtime cuda_cccl cuda_nvrtc; do
+    cp -asn "$NVD/$p/include/." "$CUDA_HOME/include/" 2>/dev/null || true
+  done
+  for p in cuda_runtime cuda_nvcc cuda_nvrtc; do
+    cp -asn "$NVD/$p/lib/." "$CUDA_HOME/lib64/" 2>/dev/null || true
+  done
+  ln -sfn "$CUDA_HOME" /usr/local/cuda
+fi
+export PATH="$CUDA_HOME/bin:$PATH"
+export LD_LIBRARY_PATH="$CUDA_HOME/lib64:${LD_LIBRARY_PATH:-}"
+command -v g++ >/dev/null 2>&1 || { echo "installing g++"; apt-get update -qq && apt-get install -y -qq g++ >/dev/null 2>&1 || true; }
+echo "nvcc: $(nvcc --version | grep release || echo MISSING)"
+
+# Verify nvcc can actually target sm_100 before we lean on it.
+echo '__global__ void k(){}' > /tmp/_t.cu
+if nvcc -arch=sm_100 -c /tmp/_t.cu -o /tmp/_t.o 2>/tmp/_nvcc.err; then
+  echo "nvcc sm_100 compile: OK"
+else
+  echo "nvcc sm_100 compile: FAILED"; cat /tmp/_nvcc.err; exit 1
+fi
 
 export PYTHONUNBUFFERED=1
 python -c "import torch; p=torch.cuda.get_device_properties(0); print('torch', torch.__version__, 'cuda', torch.version.cuda, '|', torch.cuda.get_device_name(0), 'sm', p.major, p.minor)"
 
 echo ""
 echo "=========================================================="
-echo " Run PoC  (first sparse call NVRTC-compiles the kernel; ~minutes)"
+echo " Run PoC  (first calls JIT-compile CSR .cu + NVRTC kernel; ~minutes)"
 echo "=========================================================="
 cd "$ROOT/python/fmha_sm100/cute"
 python poc_speedup.py
