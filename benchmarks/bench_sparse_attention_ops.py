@@ -268,17 +268,25 @@ def bench_paged(b, h_q, h_k, q_len, k_len, d, output_mode, causal, dtype_str,
 
 
 def _make_first_topk_q2k(b, q_len, k_len, h_k, topk, blk_kv, device):
-    """Build q2k [h_k, total_q, topK] selecting the first top-K KV blocks.
+    """Build q2k [h_k, total_q, topK] with a per-(token, kv_head) random sample
+    of ``actual`` distinct KV block indices in ``[0, num_kv_blocks)``, sorted
+    ascending and right-padded with ``-1`` (strict-ascending contract from
+    ``_validate_fmha_inputs``).
 
-    Matches the reference sparse benchmark's "first top-K pages" pattern;
-    causal-safe (early blocks only).
+    A scattered pattern better characterises the kernel against real
+    ``sparse_topk_select`` outputs than the cache-friendly "first top-K" rows.
     """
     num_kv_blocks = (k_len + blk_kv - 1) // blk_kv
     actual = min(topk, num_kv_blocks)
     total_q = b * q_len
     q2k = torch.full((h_k, total_q, topk), -1, dtype=torch.int32, device=device)
-    sel = torch.arange(actual, dtype=torch.int32, device=device)
-    q2k[:, :, :actual] = sel.view(1, 1, -1)
+    # Per-(kv_head, token) random sample of `actual` distinct page indices:
+    # argsort a per-row uniform-random key gives a permutation, then take the
+    # first `actual` columns and sort ascending to satisfy strict-ascending.
+    rand_keys = torch.rand(h_k, total_q, num_kv_blocks, device=device)
+    perm = torch.argsort(rand_keys, dim=-1)
+    sel, _ = torch.sort(perm[..., :actual], dim=-1)
+    q2k[:, :, :actual] = sel.to(torch.int32)
     return q2k.contiguous(), actual
 
 
@@ -378,8 +386,15 @@ def bench_sparse(b, h_q, h_k, q_len, k_len, d, output_mode, causal, dtype_str,
     actual_block_num = min(topk, pages_per_seq)
     total_q = b * q_len
     kv_block_indexes = torch.full((total_q, h_k, kv_block_num), -1, device=device, dtype=torch.int32)
-    selected_blocks = torch.arange(actual_block_num, device=device, dtype=torch.int32)
-    kv_block_indexes[:, :, :actual_block_num] = selected_blocks.view(1, 1, -1)
+    # Per-(token, kv_head) random sample of `actual_block_num` distinct page
+    # indices in [0, pages_per_seq), sorted ascending — matches the
+    # strict-ascending contract enforced by `_validate_fmha_inputs` and
+    # mimics the scattered output of real `sparse_topk_select` so we don't
+    # always hit the same low-numbered, cache-friendly pages.
+    rand_keys = torch.rand(total_q, h_k, pages_per_seq, device=device)
+    perm = torch.argsort(rand_keys, dim=-1)
+    selected_blocks, _ = torch.sort(perm[..., :actual_block_num], dim=-1)
+    kv_block_indexes[:, :, :actual_block_num] = selected_blocks.to(torch.int32)
 
     plan_info = fmha_sm100_plan(qo_lens, kv_lens, h_q,
         qo_offset=qo_offset_tensor,
