@@ -42,7 +42,7 @@ BLK = 128
 TOPK = 16                    # k*blk = 2048 KV-token budget per query
 DTYPE = torch.bfloat16
 
-SPEEDUP_SEQS = [8192, 16384, 32768, 65536, 131072]
+SPEEDUP_SEQS = [8192, 16384, 32768, 65536, 131072, 196608, 262144]
 # The PyTorch golden reference materializes a full O(S^2 * H) score matrix, so
 # correctness is checked only at small S (the kernel is shape-agnostic; matching
 # the reference at these lengths validates it).
