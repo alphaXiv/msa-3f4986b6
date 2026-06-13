@@ -49,27 +49,45 @@ if command -v nvcc >/dev/null 2>&1; then
   fi
 fi
 if [ "$have_nvcc" -eq 0 ]; then
-  echo "--- provisioning nvcc 12.8 from pip wheels ---"
-  pip install -q "nvidia-cuda-nvcc-cu12~=12.8.0" "nvidia-cuda-runtime-cu12~=12.8.0" \
-      "nvidia-cuda-cccl-cu12~=12.8.0" "nvidia-cuda-nvrtc-cu12~=12.8.0"
-  # `nvidia` is a PEP-420 namespace package, so nvidia.__file__ is None; use
-  # __path__ to find the wheels' install dir, with a find() fallback.
+  # Try pip wheels first (deterministic, fast). The full nvcc *driver* lives in
+  # nvidia-cuda-nvcc-cu12; torch only bundles a slim ptxas-only variant, so we
+  # force-reinstall the full wheel and then LOCATE nvcc by scoped find (the
+  # bundled slim one may shadow it). If no nvcc driver materializes, fall back
+  # to the apt cuda-toolkit-12-8 metapackage.
+  echo "--- provisioning nvcc 12.8: pip wheels ---"
+  pip install -q --force-reinstall --no-deps "nvidia-cuda-nvcc-cu12~=12.8.0" 2>&1 | tail -1 || true
+  pip install -q "nvidia-cuda-runtime-cu12~=12.8.0" "nvidia-cuda-cccl-cu12~=12.8.0" \
+      "nvidia-cuda-nvrtc-cu12~=12.8.0" 2>&1 | tail -1 || true
   NVD=$(python -c "import nvidia; print(nvidia.__path__[0])")
-  echo "nvidia wheels dir: $NVD"
-  echo "cuda_nvcc/bin:"; ls "$NVD/cuda_nvcc/bin" 2>/dev/null | tr '\n' ' '; echo
-  [ -x "$NVD/cuda_nvcc/bin/nvcc" ] || { echo "nvcc wheel missing at $NVD/cuda_nvcc/bin/nvcc"; exit 1; }
-  export CUDA_HOME=/opt/cudahome
-  rm -rf "$CUDA_HOME"; mkdir -p "$CUDA_HOME/bin" "$CUDA_HOME/include" "$CUDA_HOME/lib64"
-  cp -asn "$NVD/cuda_nvcc/bin/." "$CUDA_HOME/bin/" 2>/dev/null || true
-  ln -sfn "$NVD/cuda_nvcc/nvvm" "$CUDA_HOME/nvvm"
-  for p in cuda_nvcc cuda_runtime cuda_cccl cuda_nvrtc; do
-    [ -d "$NVD/$p/include" ] && cp -asn "$NVD/$p/include/." "$CUDA_HOME/include/" 2>/dev/null || true
-  done
-  for p in cuda_runtime cuda_nvcc cuda_nvrtc; do
-    [ -d "$NVD/$p/lib" ] && cp -asn "$NVD/$p/lib/." "$CUDA_HOME/lib64/" 2>/dev/null || true
-  done
-  ln -sfn "$CUDA_HOME" /usr/local/cuda
-  echo "CUDA_HOME/bin:"; ls "$CUDA_HOME/bin" 2>/dev/null | tr '\n' ' '; echo
+  NVCC_SRC=$(find "$NVD" -type f -name nvcc 2>/dev/null | head -1 || true)
+  echo "nvcc driver found at: ${NVCC_SRC:-NONE}"
+  if [ -n "$NVCC_SRC" ]; then
+    NVBIN=$(dirname "$NVCC_SRC"); NVROOT=$(dirname "$NVBIN")
+    export CUDA_HOME=/opt/cudahome
+    rm -rf "$CUDA_HOME"; mkdir -p "$CUDA_HOME/bin" "$CUDA_HOME/include" "$CUDA_HOME/lib64"
+    cp -asn "$NVBIN/." "$CUDA_HOME/bin/" 2>/dev/null || true
+    [ -d "$NVROOT/nvvm" ] && ln -sfn "$NVROOT/nvvm" "$CUDA_HOME/nvvm"
+    for p in cuda_nvcc cuda_runtime cuda_cccl cuda_nvrtc; do
+      [ -d "$NVD/$p/include" ] && cp -asn "$NVD/$p/include/." "$CUDA_HOME/include/" 2>/dev/null || true
+    done
+    for p in cuda_runtime cuda_nvcc cuda_nvrtc; do
+      [ -d "$NVD/$p/lib" ] && cp -asn "$NVD/$p/lib/." "$CUDA_HOME/lib64/" 2>/dev/null || true
+    done
+    ln -sfn "$CUDA_HOME" /usr/local/cuda
+  else
+    echo "--- pip wheel has no nvcc driver; falling back to apt cuda-toolkit-12-8 ---"
+    export DEBIAN_FRONTEND=noninteractive
+    apt-get update -qq
+    apt-get install -y -qq apt-utils ca-certificates gnupg wget >/dev/null 2>&1 || true
+    wget -qO /tmp/cuda-keyring.deb \
+      https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2204/x86_64/cuda-keyring_1.1-1_all.deb
+    dpkg -i /tmp/cuda-keyring.deb >/dev/null 2>&1 || true
+    apt-get update -qq
+    apt-get install -y -qq cuda-toolkit-12-8 >/dev/null
+    export CUDA_HOME=/usr/local/cuda-12.8
+    ln -sfn /usr/local/cuda-12.8 /usr/local/cuda
+  fi
+  echo "CUDA_HOME=$CUDA_HOME"; echo "bin:"; ls "$CUDA_HOME/bin" 2>/dev/null | tr '\n' ' '; echo
 fi
 export PATH="$CUDA_HOME/bin:$PATH"
 export LD_LIBRARY_PATH="$CUDA_HOME/lib64:${LD_LIBRARY_PATH:-}"
