@@ -101,14 +101,19 @@ SEQS="8192,16384,32768,65536,131072"
 COMMON="--dtype bf16 --tp 1 --output_mode o --head-dim 128 --blk-kv 128 --dry-run-ms 50 --repeat-ms 300 --seqs $SEQS"
 echo "--- dense prefill ---"
 python benchmarks/bench_sparse_attention_ops.py $COMMON --sections prefill        -o "$ART/dense_prefill.tsv"
-echo "--- sparse prefill (topk=16) ---"
-python benchmarks/bench_sparse_attention_ops.py $COMMON --sections sparse_prefill --topk 16 -o "$ART/sparse_prefill.tsv"
+TOPKS="4 8 16 32"
+SPARSE_TSVS=()
+for K in $TOPKS; do
+  echo "--- sparse prefill (topk=$K) ---"
+  python benchmarks/bench_sparse_attention_ops.py $COMMON --sections sparse_prefill --topk "$K" -o "$ART/sparse_prefill_topk${K}.tsv"
+  SPARSE_TSVS+=("$ART/sparse_prefill_topk${K}.tsv")
+done
 
 echo ""
 echo "=========================================================="
 echo " 4. Analyze: speedup table -> EVAL.md"
 echo "=========================================================="
-python analyze_poc.py "$ART/dense_prefill.tsv" "$ART/sparse_prefill.tsv" "$ART/correctness.log" "$ART/EVAL.md"
+python analyze_poc.py "$ART/dense_prefill.tsv" "$ART/correctness.log" "$ART/EVAL.md" "${SPARSE_TSVS[@]}"
 cp "$ART/EVAL.md" "$ROOT/EVAL.md"
 echo ""
 echo "===== EVAL.md ====="
