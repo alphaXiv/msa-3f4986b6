@@ -71,9 +71,19 @@ python benchmarks/bench_sparse_attention_ops.py $COMMON --sections sparse_prefil
 
 echo ""
 echo "=========================================================="
-echo " 4. Analyze: speedup table -> EVAL.md"
+echo " 4. Decode speedup: paged dense vs sparse decode (q=8, MBU)"
 echo "=========================================================="
-python analyze_poc.py "$ART/dense_prefill.tsv" "$ART/sparse_prefill.tsv" "$ART/correctness.log" "$ART/EVAL.md"
+python benchmarks/bench_sparse_attention_ops.py --dtype bf16 --tp 1 --output_mode o \
+    --head-dim 128 --blk-kv 128 --dry-run-ms 50 --repeat-ms 300 \
+    --sections sparse_decode --topk 16 \
+    --decode-k 8192,32768,131072 --decode-b 16,64 \
+    -o "$ART/sparse_decode.tsv"
+
+echo ""
+echo "=========================================================="
+echo " 5. Analyze: speedup table -> EVAL.md"
+echo "=========================================================="
+python analyze_poc.py "$ART/dense_prefill.tsv" "$ART/sparse_prefill.tsv" "$ART/correctness.log" "$ART/EVAL.md" "$ART/sparse_decode.tsv"
 cp "$ART/EVAL.md" "$ROOT/EVAL.md"
 echo ""
 echo "===== EVAL.md ====="
