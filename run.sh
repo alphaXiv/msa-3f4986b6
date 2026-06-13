@@ -52,18 +52,27 @@ if [ "$have_nvcc" -eq 0 ]; then
   echo "--- provisioning nvcc 12.8 from pip wheels ---"
   pip install -q "nvidia-cuda-nvcc-cu12~=12.8.0" "nvidia-cuda-runtime-cu12~=12.8.0" \
       "nvidia-cuda-cccl-cu12~=12.8.0" "nvidia-cuda-nvrtc-cu12~=12.8.0"
-  NVD=$(python -c "import nvidia, os; print(os.path.dirname(nvidia.__file__))")
+  # `nvidia` is a PEP-420 namespace package, so nvidia.__file__ is None; use
+  # __path__ to find the wheels' install dir, with a find() fallback.
+  NVD=$(python -c "import nvidia; print(nvidia.__path__[0])")
+  echo "nvidia wheels dir: $NVD"; ls "$NVD" 2>/dev/null | tr '\n' ' '; echo
+  if [ ! -x "$NVD/cuda_nvcc/bin/nvcc" ]; then
+    found=$(find / -name nvcc -path '*cuda_nvcc*' 2>/dev/null | head -1)
+    [ -n "$found" ] && NVD=$(dirname "$(dirname "$(dirname "$found")")")
+  fi
+  echo "nvcc wheel binary: $NVD/cuda_nvcc/bin/nvcc"
   export CUDA_HOME=/opt/cudahome
-  mkdir -p "$CUDA_HOME/bin" "$CUDA_HOME/include" "$CUDA_HOME/lib64"
+  rm -rf "$CUDA_HOME"; mkdir -p "$CUDA_HOME/bin" "$CUDA_HOME/include" "$CUDA_HOME/lib64"
   cp -asn "$NVD/cuda_nvcc/bin/." "$CUDA_HOME/bin/" 2>/dev/null || true
   ln -sfn "$NVD/cuda_nvcc/nvvm" "$CUDA_HOME/nvvm"
   for p in cuda_nvcc cuda_runtime cuda_cccl cuda_nvrtc; do
-    cp -asn "$NVD/$p/include/." "$CUDA_HOME/include/" 2>/dev/null || true
+    [ -d "$NVD/$p/include" ] && cp -asn "$NVD/$p/include/." "$CUDA_HOME/include/" 2>/dev/null || true
   done
   for p in cuda_runtime cuda_nvcc cuda_nvrtc; do
-    cp -asn "$NVD/$p/lib/." "$CUDA_HOME/lib64/" 2>/dev/null || true
+    [ -d "$NVD/$p/lib" ] && cp -asn "$NVD/$p/lib/." "$CUDA_HOME/lib64/" 2>/dev/null || true
   done
   ln -sfn "$CUDA_HOME" /usr/local/cuda
+  echo "CUDA_HOME/bin:"; ls "$CUDA_HOME/bin" 2>/dev/null | tr '\n' ' '; echo
 fi
 export PATH="$CUDA_HOME/bin:$PATH"
 export LD_LIBRARY_PATH="$CUDA_HOME/lib64:${LD_LIBRARY_PATH:-}"
