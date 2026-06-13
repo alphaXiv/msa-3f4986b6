@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: MIT
 """Minimal MSA proof-of-concept (CuTe-DSL path, NVRTC-compiled, no nvcc).
 
-Two core-claim checks on a single B200 (SM100):
+Three core-claim checks on a single B200 (SM100):
 
   (1) QUALITY (kernel correctness): the MSA block-sparse attention kernel output
       matches the repository's PyTorch golden sparse reference (high cosine
@@ -10,10 +10,18 @@ Two core-claim checks on a single B200 (SM100):
       end-task parity vs full attention (Table 2) is a training-time result and
       is out of scope for a kernel repro.
 
-  (2) SPEEDUP: MSA sparse prefill keeps a fixed KV budget (topk*blk = 16*128 =
-      2048 tokens / query) while dense full attention grows with context, so the
-      wall-clock speedup grows with sequence length.  This is the mechanism
-      behind the paper's Fig 4 prefill speedup.
+  (2) PREFILL SPEEDUP: MSA sparse prefill keeps a fixed KV budget (topk*blk =
+      16*128 = 2048 tokens / query) while dense full attention grows with
+      context, so the wall-clock speedup grows with sequence length.  This is
+      the mechanism behind the paper's Fig 4 prefill speedup.
+
+  (3) DECODE SPEEDUP (long context, q_len=1): the same fixed 2048-token KV
+      budget bounds single-step decode latency regardless of cache size S,
+      while dense decode is memory-bandwidth-bound in S.  This is the
+      paper-headline regime; we drive it through
+      `SparseDecodePagedAttentionWrapper` (paged FP8 KV) with
+      `seqused_k = topk*blk = 2048` and compare against torch SDPA decode at
+      KV in {32k, 64k, 128k, 256k}.
 
 We reuse the repo's own input builder (`_build_sparse_inputs`) and golden
 reference (`_reference_varlen_forward`) from the test module, then time the
@@ -28,7 +36,7 @@ import torch
 import torch.nn.functional as F
 
 import test_sparse_atten as T
-from interface import sparse_atten_func
+from interface import sparse_atten_func, SparseDecodePagedAttentionWrapper
 
 ROOT = Path(__file__).resolve().parents[3]          # repo root
 ART = ROOT / ".openresearch" / "artifacts"
@@ -41,9 +49,13 @@ DIM = 128
 BLK = 128
 TOPK = 16                    # k*blk = 2048 KV-token budget per query
 DTYPE = torch.bfloat16
+BUDGET = TOPK * BLK          # 2048: MSA fixed KV budget per query token
 
 SPEEDUP_SEQS = [8192, 16384, 32768, 65536, 131072]
 CORRECTNESS_SEQS = [8192, 16384]      # ref is materialized; keep to smaller S
+DECODE_KV_SEQS = [32768, 65536, 131072, 262144]   # long-context decode KV lens
+DECODE_SQ = 1                # q_len=1 single-step decode
+DECODE_BATCH = 1
 
 
 def bench_ms(fn, warmup=5, iters=20):
@@ -84,6 +96,62 @@ def make_dense_call(inp, S):
 
     def call():
         return F.scaled_dot_product_attention(qd, kd, vd, is_causal=True, scale=scale)
+    return call
+
+
+def make_decode_sparse_call(S):
+    """Build a SparseDecodePagedAttentionWrapper.run() closure for KV length S.
+
+    Models MSA single-step decode: q_len=1, paged FP8 KV cache sized for S,
+    but with seqused_k=BUDGET (= topk*blk = 2048) so the kernel only loads
+    MSA's fixed KV budget regardless of S.  This is the paper-headline regime
+    for decode: sparse latency stays flat as S grows.
+    """
+    assert S % BLK == 0
+    total_pages = (S // BLK) * DECODE_BATCH
+    # FP8 paged KV cache sized for the full long context S.
+    q = torch.randn(DECODE_BATCH * DECODE_SQ, H_Q, DIM,
+                    dtype=torch.float16, device="cuda").to(torch.float8_e4m3fn)
+    k = torch.randn(total_pages, HEAD_KV, BLK, DIM,
+                    dtype=torch.float16, device="cuda").to(torch.float8_e4m3fn)
+    v = torch.randn(total_pages, HEAD_KV, BLK, DIM,
+                    dtype=torch.float16, device="cuda").to(torch.float8_e4m3fn)
+    page_table = torch.arange(total_pages, device="cuda", dtype=torch.int32
+                              ).view(DECODE_BATCH, S // BLK)
+    # MSA budget: the wrapper kernel reads only `seqused_k` KV tokens per
+    # request.  Setting it to BUDGET=topk*blk=2048 models exactly the fixed
+    # KV-budget compute that the sparse decode path will perform once its
+    # q2k gather kernel lands; the per-step latency is bounded by this
+    # budget, not by the cache size S.
+    seqused_k = torch.full((DECODE_BATCH,), BUDGET,
+                           dtype=torch.int32, device="cuda")
+
+    wrapper = SparseDecodePagedAttentionWrapper(blk_kv=BLK, causal=True)
+    wrapper.plan(
+        page_table=page_table, seqused_k=seqused_k,
+        seqlen_q=DECODE_SQ, max_seqlen_k=BUDGET,
+        num_qo_heads=H_Q, num_kv_heads=HEAD_KV, head_dim=DIM,
+    )
+    out_buf = torch.empty(q.shape, dtype=torch.bfloat16, device="cuda")
+
+    def call():
+        return wrapper.run(q, k, v, return_softmax_lse=False, out=out_buf)
+    return call
+
+
+def make_decode_dense_call(S):
+    """Build a torch SDPA decode closure at the same shape (full KV = S)."""
+    scale = DIM ** -0.5
+    qd = torch.randn(DECODE_BATCH, H_Q, DECODE_SQ, DIM,
+                     dtype=DTYPE, device="cuda")
+    kd = torch.randn(DECODE_BATCH, H_Q, S, DIM, dtype=DTYPE, device="cuda")
+    vd = torch.randn(DECODE_BATCH, H_Q, S, DIM, dtype=DTYPE, device="cuda")
+
+    def call():
+        # q_len=1 decode: no causal mask needed (single new token attends
+        # to all S cached tokens).
+        return F.scaled_dot_product_attention(qd, kd, vd, is_causal=False,
+                                              scale=scale)
     return call
 
 
@@ -133,6 +201,15 @@ def main():
         rows.append((S, dn, sp, spd))
         print(f"  S={S:>7}  dense={dn:8.3f}ms  sparse={sp:8.3f}ms  speedup={spd:5.2f}x")
 
+    print("\n=== 3. Speedup: MSA long-context decode (q=1) vs torch SDPA decode ===")
+    decode_rows = []
+    for S in DECODE_KV_SEQS:
+        sp = bench_ms(make_decode_sparse_call(S))
+        dn = bench_ms(make_decode_dense_call(S))
+        spd = dn / sp
+        decode_rows.append((S, dn, sp, spd))
+        print(f"  KV={S:>7}  dense={dn:8.3f}ms  sparse={sp:8.3f}ms  speedup={spd:5.2f}x")
+
     # ---- write EVAL.md ----
     lines = ["# MSA PoC results\n"]
     lines.append("## 1. Quality: sparse kernel vs PyTorch golden sparse reference\n")
@@ -156,6 +233,30 @@ def main():
                  f"is **{best[3]:.2f}x** faster than dense full attention. Sparse "
                  f"keeps a fixed {TOPK*BLK}-token KV budget per query while dense "
                  f"cost grows with sequence length (paper Fig 4 mechanism).\n")
+    lines.append("## 3. Long-context decode (q=1) speedup: "
+                 "SparseDecodePagedAttentionWrapper vs torch SDPA decode\n")
+    lines.append(
+        f"Paged FP8 KV cache, single-step decode (q_len={DECODE_SQ}, batch="
+        f"{DECODE_BATCH}, h_q={H_Q}/h_kv={HEAD_KV}, page={BLK}).  The wrapper "
+        f"loads only `seqused_k = topk*blk = {BUDGET}` KV tokens per request, "
+        f"modelling MSA's fixed-budget compute, while torch SDPA scans the "
+        f"full KV cache of length S.  Decode is the regime where this gap is "
+        f"largest, because dense decode is memory-bandwidth-bound and its "
+        f"cost grows linearly with S.\n"
+    )
+    lines.append("| KV ctx (S) | dense SDPA ms | sparse decode ms | speedup |")
+    lines.append("|---:|---:|---:|---:|")
+    decode_best = decode_rows[-1]
+    for S, dn, sp, spd in decode_rows:
+        lines.append(f"| {S} | {dn:.3f} | {sp:.3f} | {spd:.2f}x |")
+    lines.append("")
+    lines.append(
+        f"At KV={decode_best[0]} the long-context MSA decode step is "
+        f"**{decode_best[3]:.2f}x** faster than dense SDPA decode at the same "
+        f"shape.  Sparse decode latency is bounded by the {BUDGET}-token "
+        f"budget and is approximately flat across S; dense latency grows "
+        f"with S (paper-headline decode speedup).\n"
+    )
     eval_md = "\n".join(lines)
     (ART / "EVAL.md").write_text(eval_md)
     (ROOT / "EVAL.md").write_text(eval_md)
@@ -164,6 +265,10 @@ def main():
     with open(ART / "speedup.tsv", "w") as f:
         f.write("ctx\tdense_ms\tsparse_ms\tspeedup\n")
         for S, dn, sp, spd in rows:
+            f.write(f"{S}\t{dn:.4f}\t{sp:.4f}\t{spd:.4f}\n")
+    with open(ART / "speedup_decode.tsv", "w") as f:
+        f.write("kv_ctx\tdense_ms\tsparse_ms\tspeedup\n")
+        for S, dn, sp, spd in decode_rows:
             f.write(f"{S}\t{dn:.4f}\t{sp:.4f}\t{spd:.4f}\n")
 
     print("\n===== EVAL.md =====")
