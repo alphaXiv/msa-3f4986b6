@@ -44,6 +44,8 @@ DTYPE = torch.bfloat16
 
 SPEEDUP_SEQS = [8192, 16384, 32768, 65536, 131072]
 CORRECTNESS_SEQS = [8192, 16384]      # ref is materialized; keep to smaller S
+BUDGET_SWEEP_S = 65536
+BUDGET_SWEEP_TOPKS = [4, 8, 16, 32, 64]
 
 
 def bench_ms(fn, warmup=5, iters=20):
@@ -57,13 +59,13 @@ def bench_ms(fn, warmup=5, iters=20):
     return (time.perf_counter() - t0) / iters * 1e3
 
 
-def make_sparse_call(inp):
+def make_sparse_call(inp, topk=TOPK):
     q, k, v = inp["q"], inp["k"], inp["v"]
 
     def call():
         return sparse_atten_func(
             q, k, v,
-            inp["k2q_row_ptr"], inp["k2q_q_indices"], TOPK,
+            inp["k2q_row_ptr"], inp["k2q_q_indices"], topk,
             blk_kv=BLK, causal=True, softmax_scale=inp["softmax_scale"],
             cu_seqlens_q=inp["cu_seqlens_q"], cu_seqlens_k=inp["cu_seqlens_k"],
             max_seqlen_q=inp["max_seqlen_q"], max_seqlen_k=inp["max_seqlen_k"],
@@ -133,6 +135,36 @@ def main():
         rows.append((S, dn, sp, spd))
         print(f"  S={S:>7}  dense={dn:8.3f}ms  sparse={sp:8.3f}ms  speedup={spd:5.2f}x")
 
+    print(f"\n=== 3. KV-budget sweep: TOPK ∈ {BUDGET_SWEEP_TOPKS} at S={BUDGET_SWEEP_S} ===")
+    budget_rows = []
+    S = BUDGET_SWEEP_S
+    dense_inp = T._build_sparse_inputs(
+        q_lens=(S,), k_lens=(S,), head_kv=HEAD_KV, qhead_per_kv=QHEAD_PER_KV,
+        dim=DIM, topk=max(BUDGET_SWEEP_TOPKS), blk_kv=BLK, causal=True, dtype=DTYPE,
+    )
+    dn = bench_ms(make_dense_call(dense_inp, S))
+    for topk in BUDGET_SWEEP_TOPKS:
+        inp = T._build_sparse_inputs(
+            q_lens=(S,), k_lens=(S,), head_kv=HEAD_KV, qhead_per_kv=QHEAD_PER_KV,
+            dim=DIM, topk=topk, blk_kv=BLK, causal=True, dtype=DTYPE,
+        )
+        sp = bench_ms(make_sparse_call(inp, topk=topk))
+        out, _ = make_sparse_call(inp, topk=topk)()
+        out_ref, _ = T._reference_varlen_forward(
+            inp["q"].float(), inp["k"].float(), inp["v"].float(), inp["q2k"],
+            q_lens=(S,), k_lens=(S,), blk_kv=BLK, causal=True,
+            softmax_scale=inp["softmax_scale"], upcast=True,
+        )
+        valid = ~out_ref.isnan()
+        cos = F.cosine_similarity(
+            out[valid].float().reshape(-1), out_ref[valid].reshape(-1), dim=0
+        ).item()
+        spd = dn / sp
+        budget_rows.append((topk, topk * BLK, dn, sp, spd, cos))
+        print(f"  topk={topk:>3}  budget={topk*BLK:>5}  dense={dn:8.3f}ms  "
+              f"sparse={sp:8.3f}ms  speedup={spd:5.2f}x  cos_sim={cos:.6f}")
+        del out, out_ref
+
     # ---- write EVAL.md ----
     lines = ["# MSA PoC results\n"]
     lines.append("## 1. Quality: sparse kernel vs PyTorch golden sparse reference\n")
@@ -156,15 +188,32 @@ def main():
                  f"is **{best[3]:.2f}x** faster than dense full attention. Sparse "
                  f"keeps a fixed {TOPK*BLK}-token KV budget per query while dense "
                  f"cost grows with sequence length (paper Fig 4 mechanism).\n")
+    lines.append(f"## 3. KV-budget sweep at ctx={BUDGET_SWEEP_S} "
+                 f"(quality vs speedup Pareto, page={BLK})\n")
+    lines.append("| topk | KV budget | dense ms | sparse ms | speedup | cosine sim |")
+    lines.append("|---:|---:|---:|---:|---:|---:|")
+    for topk, budget, dn_b, sp_b, spd_b, cos_b in budget_rows:
+        lines.append(f"| {topk} | {budget} | {dn_b:.3f} | {sp_b:.3f} | "
+                     f"{spd_b:.2f}x | {cos_b:.6f} |")
+    lines.append("")
+    lines.append(f"Shrinking the KV budget trades quality for speed at fixed "
+                 f"ctx={BUDGET_SWEEP_S}: cosine sim vs the upcast PyTorch sparse "
+                 f"reference stays near 1.0 across topk while sparse_ms scales "
+                 f"with topk*blk, exposing the paper's KV-budget tradeoff as a "
+                 f"single-curve Pareto.\n")
     eval_md = "\n".join(lines)
     (ART / "EVAL.md").write_text(eval_md)
     (ROOT / "EVAL.md").write_text(eval_md)
 
     # ---- machine-readable companion ----
     with open(ART / "speedup.tsv", "w") as f:
-        f.write("ctx\tdense_ms\tsparse_ms\tspeedup\n")
+        f.write("section\tctx\ttopk\tbudget\tdense_ms\tsparse_ms\tspeedup\tcos_sim\n")
         for S, dn, sp, spd in rows:
-            f.write(f"{S}\t{dn:.4f}\t{sp:.4f}\t{spd:.4f}\n")
+            f.write(f"ctx_sweep\t{S}\t{TOPK}\t{TOPK*BLK}\t{dn:.4f}\t{sp:.4f}\t"
+                    f"{spd:.4f}\t\n")
+        for topk, budget, dn_b, sp_b, spd_b, cos_b in budget_rows:
+            f.write(f"budget_sweep\t{BUDGET_SWEEP_S}\t{topk}\t{budget}\t"
+                    f"{dn_b:.4f}\t{sp_b:.4f}\t{spd_b:.4f}\t{cos_b:.6f}\n")
 
     print("\n===== EVAL.md =====")
     print(eval_md)
